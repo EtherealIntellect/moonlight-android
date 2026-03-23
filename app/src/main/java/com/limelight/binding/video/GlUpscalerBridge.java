@@ -118,6 +118,12 @@ public final class GlUpscalerBridge {
      */
     public boolean ensureCreated(Surface windowSurface, int srcW, int srcH,
                                 PreferenceConfiguration prefs, Context ctx) {
+        return ensureCreated(windowSurface, srcW, srcH, prefs, ctx, null);
+    }
+
+    public boolean ensureCreated(Surface windowSurface, int srcW, int srcH,
+                                PreferenceConfiguration prefs, Context ctx,
+                                android.view.SurfaceView surfaceView) {
         if (windowSurface == null || prefs == null) return false;
 
         // Recreate if the render target surface changed
@@ -130,6 +136,10 @@ public final class GlUpscalerBridge {
 
             try {
                 upscaler = Reflect.ctor().newInstance(windowSurface, srcW, srcH, prefs);
+                // Pass SurfaceView BEFORE the render thread starts
+                if (surfaceView != null) {
+                    setSurfaceView(surfaceView);
+                }
             } catch (Throwable t) {
                 LimeLog.warning("GL upscaler unavailable: " + t);
                 upscaler = null;
@@ -155,6 +165,14 @@ public final class GlUpscalerBridge {
 
         setPresentationHint(ctx);
         return true;
+    }
+
+    public void setSurfaceView(android.view.SurfaceView sv) {
+        if (upscaler == null || sv == null) return;
+        try {
+            java.lang.reflect.Method m = upscaler.getClass().getMethod("setSurfaceView", android.view.SurfaceView.class);
+            m.invoke(upscaler, sv);
+        } catch (Throwable ignored) { }
     }
 
     public void setPresentationHint(Context ctx) {

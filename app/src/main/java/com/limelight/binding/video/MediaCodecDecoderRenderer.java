@@ -63,6 +63,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     // stats
     private final DecodeLatencyTracker decodeLatencyTracker = new DecodeLatencyTracker();
+    // Separate tracker for display latency: maps ptsUs → System.nanoTime() at enqueue
+    // Not consumed by decode path, only by OnFrameRenderedListener
+    private final java.util.concurrent.ConcurrentHashMap<Long, Long> renderEnqueueNsMap = new java.util.concurrent.ConcurrentHashMap<>(128);
 
     // Offload heavy perf overlay formatting off the decode thread
     private final Handler perfOverlayHandler = new Handler(Looper.getMainLooper());
@@ -866,7 +869,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 glUpscaler = new GlUpscalerBridge();
             }
 
-            if (glUpscaler.ensureCreated(renderTarget, coldCfg.initialWidth, coldCfg.initialHeight, prefs, context)) {
+            if (glUpscaler.ensureCreated(renderTarget, coldCfg.initialWidth, coldCfg.initialHeight, prefs, context, surfaceViewRef)) {
                 final Surface in = glUpscaler.getDecoderInputSurface();
                 if (in != null) {
                     __codecSurface = in;
@@ -1092,19 +1095,29 @@ try {
             }
         }
 
-        if (USE_FRAME_RENDER_TIME && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             videoDecoder.setOnFrameRenderedListener(new MediaCodec.OnFrameRenderedListener() {
                 @Override
                 public void onFrameRendered(MediaCodec mediaCodec, long presentationTimeUs, long renderTimeNanos) {
-                    long delta = (renderTimeNanos / 1000000L) - (presentationTimeUs / 1000);
-                    if (delta >= 0 && delta < 1000) {
-                        // totalTimeMs is the render-time based end-to-end metric
-                        activeWindowVideoStats.totalTimeMs += delta;
-
-                        // keep endToEndLatencyMs in sync with what the overlay expects
-                        activeWindowVideoStats.endToEndLatencyMs += delta;
+                    // Use System.nanoTime() as our "rendered" timestamp (same clock as enqueue)
+                    // The callback fires when the frame is returned from display pipeline
+                    long renderedNs = System.nanoTime();
+                    Long enqNs = renderEnqueueNsMap.remove(presentationTimeUs);
+                    if (enqNs != null) {
+                        long displayMs = (renderedNs - enqNs) / 1_000_000L;
+                        if (displayMs >= 0 && displayMs < 1000) {
+                            activeWindowVideoStats.displayLatencyMs += displayMs;
+                            activeWindowVideoStats.displayLatencySamples++;
+                        }
                     }
 
+                    if (USE_FRAME_RENDER_TIME) {
+                        long delta = (renderTimeNanos / 1000000L) - (presentationTimeUs / 1000);
+                        if (delta >= 0 && delta < 1000) {
+                            activeWindowVideoStats.totalTimeMs += delta;
+                            activeWindowVideoStats.endToEndLatencyMs += delta;
+                        }
+                    }
                 }
             }, null);
         }
@@ -1157,6 +1170,14 @@ try {
         return 0f;
     }
     private GlUpscalerBridge glUpscaler;
+    private android.view.SurfaceView surfaceViewRef;
+
+    public void setSurfaceView(android.view.SurfaceView sv) {
+        this.surfaceViewRef = sv;
+        if (glUpscaler != null) {
+            glUpscaler.setSurfaceView(sv);
+        }
+    }
 
     // All threads that interact with the MediaCodec instance must call this function regularly!
     private boolean doCodecRecoveryIfRequired(int quiescenceFlag) {
@@ -3164,6 +3185,14 @@ try {
             timestampUs = lastTimestampUs + 1;
         }
         lastTimestampUs = timestampUs;
+
+        // Store enqueue nanoTime for display latency measurement (OnFrameRenderedListener)
+        renderEnqueueNsMap.put(timestampUs, System.nanoTime());
+        // Prune old entries to prevent unbounded growth
+        if (renderEnqueueNsMap.size() > 300) {
+            long cutoff = System.nanoTime() - 5_000_000_000L; // 5 seconds
+            renderEnqueueNsMap.entrySet().removeIf(e -> e.getValue() < cutoff);
+        }
 
         numFramesIn++;
 

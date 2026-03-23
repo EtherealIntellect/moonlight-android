@@ -210,6 +210,9 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        // Init file logging (MIUI suppresses logcat for non-system apps)
+        LimeLog.initFileLog(getExternalFilesDir(null));
+
         // Assume we're in the foreground when created to avoid a race
         // between binding to CMS and onResume()
         inForeground = true;

@@ -227,7 +227,7 @@
 
         <CheckBoxPreference
             android:key="checkbox_async_prefer_lower_delays"
-            android:defaultValue="false"
+            android:defaultValue="true"
             android:title="@string/pref_async_prefer_lower_delays_title"
             android:summary="@string/pref_async_prefer_lower_delays_summary"
             android:dependency="checkbox_async_decode"
@@ -237,18 +237,18 @@
             android:key="checkbox_immediate_frame_delivery"
             android:title="@string/immediate_frame_delivery_title"
             android:summary="@string/immediate_frame_delivery_summary"
-            android:defaultValue="false"
+            android:defaultValue="true"
             app:iconSpaceReserved="false" />
 
         <CheckBoxPreference
             android:key="checkbox_custom_decoder_output_timeout_us"
             android:title="@string/decoder_output_dequeue_timeout_custom_title"
             android:summary="@string/decoder_output_dequeue_timeout_custom_summary"
-            android:defaultValue="false"
+            android:defaultValue="true"
             app:iconSpaceReserved="false" />
 
         <com.limelight.preferences.SeekBarPreference
-            android:defaultValue="50000"
+            android:defaultValue="0"
             android:key="seekbar_decoder_output_timeout_us"
             android:dependency="checkbox_custom_decoder_output_timeout_us"
             android:max="50000"
@@ -265,6 +265,13 @@
             android:key="checkbox_gpu_path_mode"
             android:title="@string/gpu_path_mode_title"
             android:summary="@string/gpu_path_mode_summary"
+            android:defaultValue="true"
+            app:iconSpaceReserved="false" />
+
+        <CheckBoxPreference
+            android:key="checkbox_front_buffer_rendering"
+            android:title="@string/front_buffer_title"
+            android:summary="@string/front_buffer_summary"
             android:defaultValue="false"
             app:iconSpaceReserved="false" />
 
@@ -339,7 +346,7 @@
             android:key="pref_cpu_warmup_enable"
             android:title="@string/pref_cpu_warmup_enable_title"
             android:summary="@string/pref_cpu_warmup_enable_summary"
-            android:defaultValue="false"
+            android:defaultValue="true"
             app:iconSpaceReserved="false" />
 
         <CheckBoxPreference

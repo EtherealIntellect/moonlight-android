@@ -19,6 +19,8 @@ class VideoStats {
     long measurementStartTimestamp;
     public long decoderSamples = 0;
     public long decoderMisses = 0;
+    long displayLatencyMs;
+    long displayLatencySamples;
 
     void add(VideoStats other) {
         this.decoderTimeMs += other.decoderTimeMs;
@@ -33,6 +35,8 @@ class VideoStats {
         // Decode latency sample counters
         this.decoderSamples += other.decoderSamples;
         this.decoderMisses += other.decoderMisses;
+        this.displayLatencyMs += other.displayLatencyMs;
+        this.displayLatencySamples += other.displayLatencySamples;
 
         if (this.minHostProcessingLatency == 0) {
             this.minHostProcessingLatency = other.minHostProcessingLatency;
@@ -68,6 +72,8 @@ class VideoStats {
         // Decode latency sample accounting
         this.decoderSamples = other.decoderSamples;
         this.decoderMisses = other.decoderMisses;
+        this.displayLatencyMs = other.displayLatencyMs;
+        this.displayLatencySamples = other.displayLatencySamples;
     }
 
     void clear() {
@@ -88,6 +94,8 @@ class VideoStats {
         // Decode latency sample accounting
         this.decoderSamples = 0;
         this.decoderMisses = 0;
+        this.displayLatencyMs = 0;
+        this.displayLatencySamples = 0;
     }
 
     VideoStatsFps getFps() {

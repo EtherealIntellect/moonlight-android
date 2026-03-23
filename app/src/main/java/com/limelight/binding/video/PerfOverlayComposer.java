@@ -166,6 +166,11 @@ public final class PerfOverlayComposer {
             if (prefsSnapshot.enablePerfOverlayLiteAdvanced) {
                 sb.append(" / ");
                 sb.append(context.getString(R.string.perf_overlay_lite_e2e, e2eTotalMs));
+                // Display latency (enqueue-to-rendered, measured via OnFrameRenderedListener)
+                if (lastTwo.displayLatencySamples > 0) {
+                    float dispMs = (float) lastTwo.displayLatencyMs / (float) lastTwo.displayLatencySamples;
+                    sb.append(" / D2S:").append(String.format("%.1f", dispMs)).append("ms");
+                }
                 sb.append("  ");
             }
 
@@ -293,6 +298,11 @@ public final class PerfOverlayComposer {
             // Decode time and end-to-end latency
             sb.append(context.getString(R.string.perf_overlay_dectime, decodeTimeMs));
             sb.append(context.getString(R.string.perf_overlay_lite_e2e, e2eTotalMs));
+            // Display pipeline latency (enqueue → rendered callback)
+            if (lastTwo.displayLatencySamples > 0) {
+                float dispMs = (float) lastTwo.displayLatencyMs / (float) lastTwo.displayLatencySamples;
+                sb.append('\n').append("Display pipeline: ").append(String.format("%.1f", dispMs)).append("ms");
+            }
         }
 
         final String fullLog = sb.toString();

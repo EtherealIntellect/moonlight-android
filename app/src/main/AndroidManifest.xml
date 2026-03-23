@@ -55,6 +55,7 @@
         android:gwpAsanMode="always"
         android:localeConfig="@xml/locales_config"
         android:enableOnBackInvokedCallback="false"
+        android:appCategory="game"
         android:theme="@style/AppTheme"
         >
 

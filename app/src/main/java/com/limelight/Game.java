@@ -450,6 +450,9 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        // Init file logging (MIUI suppresses logcat for non-system apps)
+        LimeLog.initFileLog(getExternalFilesDir(null));
+
         instance = this;
         timerHandler = new Handler(Looper.getMainLooper());
 
@@ -990,6 +993,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
                 // Der Decoder erhält die jeweils aktive Oberfläche vom Container
                 decoderRenderer.setRenderTarget(streamContainer.getSurface());
+                decoderRenderer.setSurfaceView(streamContainer.getSurfaceView());
 
                 // Starten Sie die NvConnection
                 conn.start(new AndroidAudioRenderer(Game.this, prefConfig.playHostAudio),

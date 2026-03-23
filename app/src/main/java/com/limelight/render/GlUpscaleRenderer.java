@@ -19,9 +19,11 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.util.concurrent.atomic.AtomicBoolean;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.view.Choreographer;
+import android.view.SurfaceControl;
 
 /*
  * FidelityFX Super Resolution 1.0 (FSR1) — EASU + RCAS (GLES3 + OES port)
@@ -762,6 +764,24 @@ public final class GlUpscaleRenderer implements SurfaceTexture.OnFrameAvailableL
     // EGL extension cache (avoid try/catch per-frame)
     private boolean hasPresentationTimeExt = false;
 
+    // Front buffer rendering (bypass SurfaceFlinger compositor)
+    private boolean frontBufferActive = false;
+    private boolean usingSurfaceControlPath = false; // Path B: HardwareBuffer + SurfaceControl
+    private long debugFrameCount = 0;
+
+    // SurfaceView reference for SurfaceControl child layer (Path B)
+    private android.view.SurfaceView surfaceViewRef;
+
+    // Path B objects (API 33+): HardwareBuffer + SurfaceControl
+    private android.hardware.HardwareBuffer scHardwareBuffer;
+    private SurfaceControl scLayer;
+    private int scFBO;
+    private int scRBO;
+    private int scBufW;  // HardwareBuffer width (portrait physical, e.g. 720)
+    private int scBufH;  // HardwareBuffer height (portrait physical, e.g. 1600)
+    private int scSurfW; // Original landscape width (e.g. 1600)
+    private int scSurfH; // Original landscape height (e.g. 720)
+
     // Force swapInterval=0 to prevent eglSwapBuffers() from blocking on vsync.
     private boolean swapIntervalZeroApplied = false;
     private int swapIntervalZeroFailCount = 0;
@@ -953,6 +973,14 @@ public final class GlUpscaleRenderer implements SurfaceTexture.OnFrameAvailableL
         this.srcH = Math.max(1, srcH);
         this.prefs = prefs;
         this.appContext = null;
+    }
+
+    /**
+     * Set the SurfaceView reference for Path B (SurfaceControl + HardwareBuffer).
+     * Must be called before the render thread starts.
+     */
+    public void setSurfaceView(android.view.SurfaceView sv) {
+        this.surfaceViewRef = sv;
     }
 
     /**
@@ -1369,9 +1397,18 @@ public final class GlUpscaleRenderer implements SurfaceTexture.OnFrameAvailableL
 
         boolean didUpdateTex = false;
 
+        // DEBUG: log every 60 frames
+        if (usingSurfaceControlPath && (debugFrameCount++ % 60 == 0)) {
+            LimeLog.info("PathB RENDER: frame=" + debugFrameCount
+                    + " newFrame=" + newFrame + " drainCount=" + drainCount
+                    + " hasEverUpdatedTex=" + hasEverUpdatedTex
+                    + " oesTexId=" + oesTexId + " fbW=" + fbW + " fbH=" + fbH);
+        }
+
         try {
             if (decoderSurfaceTex != null && newFrame) {
                 if (!ensureSurfaceTextureAttached()) {
+                    LimeLog.warning("PathB: SurfaceTexture NOT attached, skipping frame");
                     return; // do not call updateTexImage() when detached
                 }
 
@@ -1448,9 +1485,14 @@ public final class GlUpscaleRenderer implements SurfaceTexture.OnFrameAvailableL
             return;
         }
 
-        // Fullscreen draw overwrites all pixels; clearing is redundant
-        ensureViewport(fbW, fbH);// Explicit clear helps tile-based GPUs avoid costly backbuffer LOADs.
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+        ensureViewport(fbW, fbH);
+        // Always glClear — Path B uses FBO so no tearing concern from clear.
+        // Path A (EGL single-buffer on Adreno) skips clear to avoid black tearing.
+        if (frontBufferActive && !usingSurfaceControlPath) {
+            // Path A: skip clear (display scanout catches black as tearing)
+        } else {
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+        }
 
         final boolean gpuPath = (prefs != null && prefs.gpuPathMode);
         if (gpuPath) {
@@ -1466,9 +1508,26 @@ public final class GlUpscaleRenderer implements SurfaceTexture.OnFrameAvailableL
                 if (fsrEnabled) maybeUpdateFsrOverlay();
             }
 
-            // Safety: ensure we render to default framebuffer
-            bindFramebufferCached(0);
+            // Path B: render to HardwareBuffer FBO, submit via SurfaceControl.
+            // Keep window surface current (Mali needs it for EGLImage writes).
+            if (usingSurfaceControlPath && scFBO != 0 && scLayer != null && scHardwareBuffer != null) {
+                bindFramebufferCached(scFBO);
+                GLES20.glViewport(0, 0, scBufW, scBufH);
+                drawOesToScreen();
+                GLES20.glFlush();
+                bindFramebufferCached(0);
+                GLES20.glViewport(0, 0, fbW, fbH);
 
+                // Submit to SurfaceControl
+                SurfaceControl.Transaction txn = new SurfaceControl.Transaction();
+                txn.setBuffer(scLayer, scHardwareBuffer);
+                txn.apply();
+
+                // Fall through to eglSwapBuffers (Mali needs window surface swap)
+            }
+
+            // Normal path: render to default framebuffer
+            bindFramebufferCached(0);
             drawOesToScreen();
             if (swapAndContinue()) {
                 sizeChangedSinceLastSwap = false;
@@ -1615,7 +1674,8 @@ public final class GlUpscaleRenderer implements SurfaceTexture.OnFrameAvailableL
     }
 
     private boolean swapAndContinue() {
-        if (hasPresentationTimeExt) {
+        // Skip presentation time hints in front buffer mode (compositor is bypassed)
+        if (hasPresentationTimeExt && !frontBufferActive) {
             try {
                 final long presentNs;
                 if (useChoreoVsync) {
@@ -1628,6 +1688,17 @@ public final class GlUpscaleRenderer implements SurfaceTexture.OnFrameAvailableL
             } catch (Throwable ignored) { }
         }
 
+        // In front buffer mode, just flush (don't block). Let GPU and display race —
+        // produces thinner tear lines instead of one thick band from glFinish sync point.
+        if (frontBufferActive) {
+            GLES20.glFlush();
+        }
+
+        // Path B: skip eglSwapBuffers — we submit via SurfaceControl.Transaction.
+        // SurfaceTexture buffer cycling is handled by updateTexImage(), not eglSwapBuffers.
+        if (usingSurfaceControlPath) {
+            return true;
+        }
         final boolean ok = EGL14.eglSwapBuffers(eglDisplay, eglWindowSurface);
         if (!ok) {
             final int err = EGL14.eglGetError();
@@ -2006,12 +2077,20 @@ public final class GlUpscaleRenderer implements SurfaceTexture.OnFrameAvailableL
         }
 
         int w = 0, h = 0;
-        try {
-            EGL14.eglQuerySurface(eglDisplay, eglWindowSurface, EGL14.EGL_WIDTH,  tmpIntArray, 0);  w = tmpIntArray[0];
-            EGL14.eglQuerySurface(eglDisplay, eglWindowSurface, EGL14.EGL_HEIGHT, tmpIntArray, 0); h = tmpIntArray[0];
-        } catch (Throwable ignored) { }
 
-        lastSizeQueryOk = (w > 0 && h > 0);
+        // Path B: use HardwareBuffer dimensions, not the 1x1 pbuffer
+        if (usingSurfaceControlPath && scBufW > 0 && scBufH > 0) {
+            w = scBufW;
+            h = scBufH;
+            lastSizeQueryOk = true;
+        } else {
+            try {
+                EGL14.eglQuerySurface(eglDisplay, eglWindowSurface, EGL14.EGL_WIDTH,  tmpIntArray, 0);  w = tmpIntArray[0];
+                EGL14.eglQuerySurface(eglDisplay, eglWindowSurface, EGL14.EGL_HEIGHT, tmpIntArray, 0); h = tmpIntArray[0];
+            } catch (Throwable ignored) { }
+            lastSizeQueryOk = (w > 0 && h > 0);
+        }
+
         if (!lastSizeQueryOk) return;
 
         if (w != fbW || h != fbH) {
@@ -2385,16 +2464,46 @@ public final class GlUpscaleRenderer implements SurfaceTexture.OnFrameAvailableL
                 if (!EGL14.eglInitialize(eglDisplay, v, 0, v, 1))
                     throw new RuntimeException("eglInitialize failed");
 
+                // Query EGL extensions early (needed for front buffer config selection)
+                String eglExtStr = null;
+                try {
+                    eglExtStr = EGL14.eglQueryString(eglDisplay, EGL14.EGL_EXTENSIONS);
+                } catch (Throwable ignored) {}
+
+                // Front buffer rendering: check if requested and supported
+                final boolean wantFrontBuffer = (prefs != null && prefs.frontBufferRendering);
+                final boolean hasMutableRenderBuffer = eglExtStr != null
+                        && eglExtStr.contains("EGL_KHR_mutable_render_buffer");
+                final boolean hasAutoRefresh = eglExtStr != null
+                        && eglExtStr.contains("EGL_ANDROID_front_buffer_auto_refresh");
+                boolean canFrontBuffer = wantFrontBuffer && hasMutableRenderBuffer;
+
+                if (wantFrontBuffer && !canFrontBuffer) {
+                    LimeLog.warning("Front buffer requested but EGL_KHR_mutable_render_buffer not available");
+                }
+                if (wantFrontBuffer && canFrontBuffer) {
+                    LimeLog.info("Front buffer: mutable_render_buffer=" + hasMutableRenderBuffer
+                            + " auto_refresh=" + hasAutoRefresh);
+                }
+
                 // prefer ES3 config if possible, fallback to ES2
                 final int EGL_OPENGL_ES3_BIT_KHR = 0x00000040; // from EGL/eglplatform.h
                 int renderableType = EGL_OPENGL_ES3_BIT_KHR;
+
+                // EGL_MUTABLE_RENDER_BUFFER_BIT_KHR = 0x1000
+                int surfaceType = EGL14.EGL_WINDOW_BIT;
+                if (canFrontBuffer) {
+                    surfaceType |= 0x1000; // request single-buffer capable config
+                    LimeLog.info("Front buffer: requesting MUTABLE_RENDER_BUFFER config");
+                }
+
                 int[] cfg = {
                         EGL14.EGL_RENDERABLE_TYPE, renderableType,
                         EGL14.EGL_RED_SIZE, 8,
                         EGL14.EGL_GREEN_SIZE, 8,
                         EGL14.EGL_BLUE_SIZE, 8,
                         EGL14.EGL_ALPHA_SIZE, 8,
-                        EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                        EGL14.EGL_SURFACE_TYPE, surfaceType,
                         EGL14.EGL_NONE
                 };
 
@@ -2417,6 +2526,47 @@ public final class GlUpscaleRenderer implements SurfaceTexture.OnFrameAvailableL
 
                 if (!EGL14.eglMakeCurrent(eglDisplay, eglWindowSurface, eglWindowSurface, eglContext))
                     throw new RuntimeException("eglMakeCurrent failed");
+
+                // ===== Front buffer path selection =====
+                // Path B: HardwareBuffer + SurfaceControl (API 33+, portrait buffer for DEVICE comp)
+                // Path A: EGL mutable_render_buffer (older devices with Adreno)
+                boolean pathBActivated = false;
+                if (wantFrontBuffer && Build.VERSION.SDK_INT >= 33) {
+                    pathBActivated = tryInitPathB(eglConfig);
+                }
+
+                // Path A: EGL single-buffer (works on Adreno, try on Mali with Oculus priming)
+                if (!pathBActivated && canFrontBuffer) {
+                    // --- Oculus DirectRender.cpp Mali workaround ---
+                    // Mali requires an initial eglSwapBuffers() BEFORE switching to single-buffer.
+                    // Without this priming swap, the front buffer is never properly initialized
+                    // and the screen stays black. (From John Carmack's Oculus Mobile SDK)
+                    LimeLog.info("Front buffer Path A: priming eglSwapBuffers for Mali compatibility");
+                    EGL14.eglSwapBuffers(eglDisplay, eglWindowSurface);
+
+                    // Mali also needs glInvalidateFramebuffer before first front-buffer draw
+                    // to avoid loading stale tile memory. Set a flag for the render loop.
+                    boolean sbOk = EGL14.eglSurfaceAttrib(eglDisplay, eglWindowSurface, 0x3086, 0x3085);
+                    LimeLog.info("Front buffer Path A: EGL_SINGLE_BUFFER set = " + sbOk);
+                    if (hasAutoRefresh) {
+                        boolean arOk = EGL14.eglSurfaceAttrib(eglDisplay, eglWindowSurface, 0x314C, EGL14.EGL_TRUE);
+                        LimeLog.info("Front buffer Path A: auto-refresh set = " + arOk);
+                    }
+                    if (sbOk) {
+                        // Per EGL_KHR_mutable_render_buffer spec: the switch takes effect
+                        // at the SUBSEQUENT eglSwapBuffers. Do one more swap to activate.
+                        LimeLog.info("Front buffer Path A: activating swap to switch to single-buffer");
+                        EGL14.eglSwapBuffers(eglDisplay, eglWindowSurface);
+
+                        frontBufferActive = true;
+                        usingSurfaceControlPath = false;
+                        LimeLog.info("Front buffer Path A ACTIVE (EGL single-buffer mode)");
+                    } else {
+                        frontBufferActive = false;
+                    }
+                } else if (!pathBActivated) {
+                    frontBufferActive = false;
+                }
                 detectGpuCapsOnce();
                 // Cache native handles (eglGetCurrent* wrappers are not reference-stable across calls)
                 eglContextHandle = safeEglContextHandle(eglContext);
@@ -2445,13 +2595,8 @@ public final class GlUpscaleRenderer implements SurfaceTexture.OnFrameAvailableL
                 quadBound = false;
                 lastBoundVao = 0;
 
-                // Cache EGL_ANDROID_presentation_time support once (skip per-frame try/catch)
-                try {
-                    final String eglExt = EGL14.eglQueryString(eglDisplay, EGL14.EGL_EXTENSIONS);
-                    hasPresentationTimeExt = (eglExt != null && eglExt.contains("EGL_ANDROID_presentation_time"));
-                } catch (Throwable ignored) {
-                    hasPresentationTimeExt = false;
-                }
+                // Cache EGL_ANDROID_presentation_time support (using eglExtStr queried earlier)
+                hasPresentationTimeExt = (eglExtStr != null && eglExtStr.contains("EGL_ANDROID_presentation_time"));
 
 
             } catch (Throwable t) {
@@ -2707,7 +2852,224 @@ public final class GlUpscaleRenderer implements SurfaceTexture.OnFrameAvailableL
             eglWindowSurfaceHandle = 0L;
             attachedEglContextHandle = 0L;
             swapIntervalZeroApplied = false;
+            frontBufferActive = false;
+            usingSurfaceControlPath = false;
+            cleanupPathB();
         }
+    }
+
+    // ===== Path B: HardwareBuffer + SurfaceControl front buffer (API 33+) =====
+
+    /**
+     * Try to initialize Path B: allocate a HardwareBuffer with USAGE_FRONT_BUFFER,
+     * create an EGLImage-backed FBO, and a child SurfaceControl layer.
+     * Returns true if Path B is active; false to fall through to Path A.
+     */
+    private boolean tryInitPathB(EGLConfig eglConfig) {
+        if (Build.VERSION.SDK_INT < 33) return false;
+
+        final android.view.SurfaceView sv = surfaceViewRef;
+        if (sv == null) {
+            LimeLog.warning("Path B: no SurfaceView reference, skipping");
+            return false;
+        }
+
+        // Check if native JNI bridge is available
+        try {
+            if (!FrontBufferNative.nIsAvailable()) {
+                LimeLog.warning("Path B: native EGL extensions not available");
+                return false;
+            }
+        } catch (Throwable t) {
+            LimeLog.warning("Path B: native library not loaded — " + t.getMessage());
+            return false;
+        }
+
+        try {
+            // Get current surface dimensions
+            int[] wh = new int[1];
+            EGL14.eglQuerySurface(eglDisplay, eglWindowSurface, EGL14.EGL_WIDTH, wh, 0);
+            int surfW = wh[0]; // EGL surface width (landscape, e.g. 1600)
+            EGL14.eglQuerySurface(eglDisplay, eglWindowSurface, EGL14.EGL_HEIGHT, wh, 0);
+            int surfH = wh[0]; // EGL surface height (landscape, e.g. 720)
+            if (surfW <= 0 || surfH <= 0) {
+                LimeLog.warning("Path B: invalid surface dimensions " + surfW + "x" + surfH);
+                return false;
+            }
+            // Use SurfaceView dimensions (the actual visible area) for the buffer,
+            // not the EGL surface size (which may be wider due to letterboxing).
+            // Then counter-rotate with setBufferTransform to cancel parent's ROT_90.
+            int bufW, bufH;
+            if (sv != null && sv.getWidth() > 0 && sv.getHeight() > 0) {
+                // displayFrame from last dump: [0 181 720 1205] = 720×1024 physical pixels
+                // Our buffer after ROT_90 must match this exactly to avoid SCALE→CLIENT.
+                // SurfaceView reports landscape coords (1280×720), but physical display
+                // after letterbox is smaller. Query actual pixel dimensions.
+                android.graphics.Rect visibleRect = new android.graphics.Rect();
+                sv.getGlobalVisibleRect(visibleRect);
+                // visibleRect is in window coords (landscape): e.g. left=0 top=0 right=1280 bottom=720
+                // Physical pixels = these * density? No, just get the display metrics.
+                android.util.DisplayMetrics dm = sv.getResources().getDisplayMetrics();
+                int physW = dm.widthPixels;  // physical width in current rotation
+                int physH = dm.heightPixels; // physical height in current rotation
+                LimeLog.info("Path B: display metrics " + physW + "x" + physH
+                        + " visibleRect=" + visibleRect
+                        + " sv=" + sv.getWidth() + "x" + sv.getHeight());
+
+                // Use the EGL surface dimensions which match the SurfaceView.
+                bufW = surfW;
+                bufH = surfH;
+                LimeLog.info("Path B: buffer " + bufW + "x" + bufH + " (EGL surface dims)");
+            } else {
+                bufW = surfW;
+                bufH = surfH;
+                LimeLog.info("Path B: using EGL surface dims " + bufW + "x" + bufH);
+            }
+            scBufW = bufW;
+            scBufH = bufH;
+            scSurfW = surfW;
+            scSurfH = surfH;
+            LimeLog.info("Path B: attempting HardwareBuffer FBO setup " + bufW + "x" + bufH
+                    + " (landscape, counter-rotate for DEVICE comp)");
+
+            // Step 1: Allocate HardwareBuffer
+            // Try with USAGE_FRONT_BUFFER first, fall back without it
+            final long BASE_USAGE = android.hardware.HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
+                    | android.hardware.HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
+                    | android.hardware.HardwareBuffer.USAGE_COMPOSER_OVERLAY;
+
+            long usage = BASE_USAGE;
+            boolean hasFrontBufferFlag = false;
+            // Try with USAGE_FRONT_BUFFER (1L << 32) first
+            try {
+                long fbUsage = BASE_USAGE | (1L << 32);
+                scHardwareBuffer = android.hardware.HardwareBuffer.create(
+                        bufW, bufH, android.hardware.HardwareBuffer.RGBA_8888, 1, fbUsage);
+                usage = fbUsage;
+                hasFrontBufferFlag = true;
+                LimeLog.info("Path B: HardwareBuffer allocated WITH USAGE_FRONT_BUFFER");
+            } catch (Throwable t) {
+                LimeLog.info("Path B: USAGE_FRONT_BUFFER rejected (" + t.getMessage()
+                        + "), trying without");
+                scHardwareBuffer = null;
+            }
+
+            // Fallback: without USAGE_FRONT_BUFFER
+            if (scHardwareBuffer == null) {
+                scHardwareBuffer = android.hardware.HardwareBuffer.create(
+                        bufW, bufH, android.hardware.HardwareBuffer.RGBA_8888, 1, BASE_USAGE);
+                usage = BASE_USAGE;
+                LimeLog.info("Path B: HardwareBuffer allocated without FRONT_BUFFER");
+            }
+            LimeLog.info("Path B: HardwareBuffer " + bufW + "x" + bufH
+                    + " usage=0x" + Long.toHexString(usage)
+                    + " frontBuffer=" + hasFrontBufferFlag);
+
+            // Step 2: Create FBO + renderbuffer backed by HardwareBuffer via EGLImage (JNI)
+            // NOTE: Must keep window surface current — Mali can't write to EGLImage renderbuffers from pbuffer
+            int[] ids = new int[1];
+            GLES20.glGenFramebuffers(1, ids, 0);
+            scFBO = ids[0];
+            GLES20.glGenRenderbuffers(1, ids, 0);
+            scRBO = ids[0];
+
+            GLES20.glBindRenderbuffer(GLES20.GL_RENDERBUFFER, scRBO);
+            int result = FrontBufferNative.nBindHardwareBufferToRenderbuffer(scHardwareBuffer);
+            if (result != 1) {
+                LimeLog.warning("Path B: nBindHardwareBufferToRenderbuffer failed");
+                cleanupPathB();
+                return false;
+            }
+            LimeLog.info("Path B: HardwareBuffer bound to renderbuffer via EGLImage");
+
+            // Attach renderbuffer to FBO
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, scFBO);
+            GLES20.glFramebufferRenderbuffer(GLES20.GL_FRAMEBUFFER,
+                    GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_RENDERBUFFER, scRBO);
+
+            int fbStatus = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER);
+            if (fbStatus != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                LimeLog.warning("Path B: FBO incomplete, status=0x" + Integer.toHexString(fbStatus));
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+                cleanupPathB();
+                return false;
+            }
+            LimeLog.info("Path B: FBO complete");
+
+            // Unbind FBO for now (will bind per-frame during render)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            GLES20.glBindRenderbuffer(GLES20.GL_RENDERBUFFER, 0);
+
+            // Step 3: Create child SurfaceControl for presenting the HardwareBuffer
+            SurfaceControl parentSc = sv.getSurfaceControl();
+            if (parentSc == null) {
+                LimeLog.warning("Path B: SurfaceView.getSurfaceControl() returned null");
+                cleanupPathB();
+                return false;
+            }
+
+            // Get the SurfaceView's display area in its parent's coordinate space.
+            // In landscape mode the SurfaceView is e.g. 1280x720 (content area).
+            int svW = sv.getWidth();   // landscape width in view coords
+            int svH = sv.getHeight();  // landscape height in view coords
+            LimeLog.info("Path B: SurfaceView size = " + svW + "x" + svH);
+
+            scLayer = new SurfaceControl.Builder()
+                    .setName("moonlight-frontbuf")
+                    .setParent(parentSc)
+                    .setBufferSize(bufW, bufH)
+                    .build();
+
+            // Simple setup: visible, on top, initial buffer. No transforms.
+            SurfaceControl.Transaction initTxn = new SurfaceControl.Transaction();
+            initTxn.setVisibility(scLayer, true);
+            initTxn.setLayer(scLayer, Integer.MAX_VALUE);
+            initTxn.setBuffer(scLayer, scHardwareBuffer);
+            LimeLog.info("Path B: simple setup — visible, z=MAX, no transforms");
+
+            initTxn.apply();
+            LimeLog.info("Path B: SurfaceControl layer created — buf=" + bufW + "x" + bufH
+                    + " sv=" + svW + "x" + svH);
+
+            frontBufferActive = true; // Skip glClear on window, skip presentation time
+            usingSurfaceControlPath = true;
+            LimeLog.info("Path B ACTIVE: HardwareBuffer FBO + SurfaceControl.Transaction "
+                    + "(bypasses BufferQueue entirely)");
+            return true;
+
+        } catch (Throwable t) {
+            LimeLog.warning("Path B: failed — " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            cleanupPathB();
+            return false;
+        }
+    }
+
+    private void cleanupPathB() {
+        try {
+            FrontBufferNative.nCleanup();
+        } catch (Throwable ignored) {}
+        try {
+            if (scFBO != 0) {
+                GLES20.glDeleteFramebuffers(1, new int[]{scFBO}, 0);
+                scFBO = 0;
+            }
+            if (scRBO != 0) {
+                GLES20.glDeleteRenderbuffers(1, new int[]{scRBO}, 0);
+                scRBO = 0;
+            }
+            if (scLayer != null) {
+                SurfaceControl.Transaction txn = new SurfaceControl.Transaction();
+                txn.setVisibility(scLayer, false);
+                txn.apply();
+                scLayer.release();
+                scLayer = null;
+            }
+            if (scHardwareBuffer != null) {
+                scHardwareBuffer.close();
+                scHardwareBuffer = null;
+            }
+        } catch (Throwable ignored) {}
+        usingSurfaceControlPath = false;
     }
 
     private void bindQuad(int prog) {

@@ -368,6 +368,8 @@
     <string name="pacing_group_other">Other</string>
     <string name="gpu_path_mode_title">Fast Gl Path</string>
     <string name="gpu_path_mode_summary">Enable a minimal fast Gl Path. Forces FSR off. Disable to use FSR; </string>
+    <string name="front_buffer_title">Front Buffer Rendering</string>
+    <string name="front_buffer_summary">Bypass compositor for lower latency. May cause tearing.</string>
     <string name="Vsync_title">V-Sync</string>
     <string name="Vsync_summary">Enable V-sync alignment. Increases latency.</string>
 

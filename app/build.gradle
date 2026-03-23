@@ -146,13 +146,13 @@ android {
 perf {
     initWith release
     matchingFallbacks = ["release"]
-    debuggable false
+    debuggable true
     minifyEnabled true
     signingConfig signingConfigs.debug
-    applicationIdSuffix ".perf"
-    resValue "string", "app_label", "Artemide"
-    resValue "string", "app_label_root", "Artemide (Root)"
-    resValue "string", "app_label_game", "Artemide (Game)"
+    applicationIdSuffix ".perf.custom"
+    resValue "string", "app_label", "Artemide2"
+    resValue "string", "app_label_root", "Artemide2 (Root)"
+    resValue "string", "app_label_game", "Artemide2 (Game)"
     buildConfigField "boolean", "LOG_VERBOSE", "false"
 
     // Make sure native is optimized (no debug NDK)

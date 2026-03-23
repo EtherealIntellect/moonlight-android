@@ -47,6 +47,7 @@ public class PreferenceConfiguration {
     // Video upscaling (FSR-like)
     public boolean videoUpscaleEnable;
     public boolean gpuPathMode;
+    public boolean frontBufferRendering;
     public String  videoUpscaleMode;     // "none", "rcas", or "easu_rcas"
     public int     videoUpscaleSharpness; // 0..100
     public int     videoUpscalePreset;   // 0=Performance, 1=Balanced, 2=Quality
@@ -78,6 +79,7 @@ public class PreferenceConfiguration {
 
 
     public static final String CHECKBOX_GPU_PATH_MODE = "checkbox_gpu_path_mode";
+    public static final String CHECKBOX_FRONT_BUFFER = "checkbox_front_buffer_rendering";
 
     private static final String DEFAULT_VIDEO_UPSCALE_MODE = "rcas";
     private static final int    DEFAULT_VIDEO_UPSCALE_SHARP = 35;
@@ -1194,6 +1196,17 @@ public class PreferenceConfiguration {
             config.videoUpscaleEnable = false;
             config.videoUpscaleMode = "none";
 
+        }
+
+        // Front buffer rendering (bypass compositor) — requires GL path
+        try {
+            config.frontBufferRendering = prefs.getBoolean(CHECKBOX_FRONT_BUFFER, false);
+        } catch (Throwable ignored) { config.frontBufferRendering = false; }
+        if (config.frontBufferRendering) {
+            // Front buffer needs the GL renderer active, force fast GPU path
+            config.videoUpscaleEnable = true;
+            config.gpuPathMode = true;
+            config.videoUpscaleMode = "none";
         }
 
         config.enableVsync = getBooleanPrefOverlayFirst(context, PREF_VSYNC, false);
