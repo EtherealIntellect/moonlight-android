@@ -266,6 +266,19 @@ public class RelativeTouchContext implements TouchContext {
                     deltaY = -deltaY;
                 }
 
+                // Flip deltas when app is in portrait but user holds landscape
+                // (SurfaceControl front buffer trick). 180° flip, no rotation.
+                if (prefConfig != null && prefConfig.frontBufferRendering
+                        && targetView != null
+                        && targetView.getContext() instanceof android.app.Activity
+                        && (((android.app.Activity) targetView.getContext()).getRequestedOrientation()
+                                == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                            || ((android.app.Activity) targetView.getContext()).getRequestedOrientation()
+                                == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT)) {
+                    deltaX = -deltaX;
+                    deltaY = -deltaY;
+                }
+
                 if (pointerCount == 2) {
                     if (confirmedScroll) {
                         conn.sendMouseHighResScroll((short)(deltaY * SCROLL_SPEED_FACTOR));

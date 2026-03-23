@@ -36,6 +36,7 @@ public class TrackpadContext implements TouchContext {
     private final Handler handler;
 
     private boolean swapAxis = false;
+    private boolean portraitRotate = false;
     private float sensitivityX = 1;
     private float sensitivityY = 1;
 
@@ -63,6 +64,16 @@ public class TrackpadContext implements TouchContext {
         this.swapAxis = swapAxis;
         this.sensitivityX = (float) sensitivityX / 100;
         this.sensitivityY = (float) sensitivityY / 100;
+    }
+
+    public TrackpadContext(NvConnection conn, int actionIndex, boolean swapAxis, int sensitivityX, int sensitivityY, boolean portraitRotate) {
+        this(conn, actionIndex, swapAxis, sensitivityX, sensitivityY);
+        this.portraitRotate = portraitRotate;
+    }
+
+    public TrackpadContext(NvConnection conn, int actionIndex, boolean portraitRotate) {
+        this(conn, actionIndex);
+        this.portraitRotate = portraitRotate;
     }
 
     private final Runnable scrollTransitionRunnable = new Runnable() {
@@ -325,7 +336,16 @@ public class TrackpadContext implements TouchContext {
             double precisionMultiplier = Math.cbrt(magnitude / ACCELERATION_THRESHOLD);
 
             float deltaX, deltaY;
-            if (swapAxis) {
+            if (portraitRotate) {
+                // Phone is in portrait mode but user holds it landscape (camera left).
+                // Raw touch: right = +Y, down = +X in portrait coords.
+                // We need: physical right → cursor right (+X), physical down → cursor down (+Y).
+                deltaX = -rawDeltaX;
+                deltaY = -rawDeltaY;
+
+                absDeltaX = Math.abs(rawDeltaX);
+                absDeltaY = Math.abs(rawDeltaY);
+            } else if (swapAxis) {
                 deltaY = rawDeltaX;
                 deltaX = rawDeltaY;
 

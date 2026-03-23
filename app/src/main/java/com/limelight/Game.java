@@ -935,8 +935,11 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         inputManager.registerInputDeviceListener(keyboardTranslator, null);
 
         // Initialize trackpad contexts
+        boolean portraitFBTrackpad = prefConfig.frontBufferRendering
+                && (getRequestedOrientation() == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    || getRequestedOrientation() == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT);
         for (int i = 0; i < trackpadContextMap.length; i++) {
-            trackpadContextMap[i] = new TrackpadContext(conn, i, prefConfig.trackpadSwapAxis, prefConfig.trackpadSensitivityX, prefConfig.trackpadSensitivityY);
+            trackpadContextMap[i] = new TrackpadContext(conn, i, prefConfig.trackpadSwapAxis, prefConfig.trackpadSensitivityX, prefConfig.trackpadSensitivityY, portraitFBTrackpad);
         }
 
         if (Objects.equals(appUUID, NvApp.REMOTE_INPUT_UUID)) {
@@ -2691,6 +2694,20 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         float normalizedX = (rawX - streamView.getX()) / scaleX;
         float normalizedY = (rawY - streamView.getY()) / scaleY;
 
+        // When using SurfaceControl portrait trick (app is portrait but user holds landscape),
+        // rotate touch coordinates to match the perceived landscape orientation.
+        // Camera-bump-left rotation: portrait Y+ = landscape X+, portrait X+ = landscape Y-
+        if (prefConfig != null && prefConfig.frontBufferRendering
+                && (getRequestedOrientation() == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    || getRequestedOrientation() == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT)) {
+            float viewW = streamView.getWidth();
+            float viewH = streamView.getHeight();
+            float rotX = viewH - normalizedY;
+            float rotY = normalizedX;
+            normalizedX = rotX;
+            normalizedY = rotY;
+        }
+
         return new float[] { normalizedX, normalizedY };
     }
 
@@ -4339,7 +4356,12 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             } else if (mode == 3) {
                 touchContextMap[i] = new RelativeTouchContext(conn, i, REFERENCE_HORIZ_RES, REFERENCE_VERT_RES, streamContainer, prefConfig);
             } else {
-                touchContextMap[i] = new TrackpadContext(conn, i);
+                // In portrait front buffer mode, the display is rotated 90° from the user's perspective.
+                // We need to rotate touch input to match: swap axes and negate to get correct direction.
+                boolean portraitFB = prefConfig.frontBufferRendering
+                        && (getRequestedOrientation() == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                            || getRequestedOrientation() == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT);
+                touchContextMap[i] = new TrackpadContext(conn, i, portraitFB);
             }
         }
 

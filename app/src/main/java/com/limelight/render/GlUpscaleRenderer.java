@@ -594,7 +594,8 @@ public final class GlUpscaleRenderer implements SurfaceTexture.OnFrameAvailableL
     private int progRcasOes = 0, rcasOes_uTex = -1, rcasOes_uInvDst = -1, rcasOes_uSharp = -1, rcasOes_uTexMat = -1;
 
     // Quad buffers (no VAO)
-    private int vboPos = 0, vboUv = 0;
+    private int vboPos = 0, vboUv = 0, vboPosFlipped = 0;
+    private int vboPosSC = 0, vboUvSC = 0; // SurfaceControl rotated+letterboxed quad
     private FloatBuffer quadPos, quadUv;
 
     // SurfaceTexture transform
@@ -1424,6 +1425,12 @@ public final class GlUpscaleRenderer implements SurfaceTexture.OnFrameAvailableL
                 }
 
                 decoderSurfaceTex.getTransformMatrix(texMatrix);
+                if (texMatrixSerial < 3) {
+                    LimeLog.info("texMatrix: [" + texMatrix[0] + "," + texMatrix[1] + "," + texMatrix[2] + "," + texMatrix[3]
+                            + " | " + texMatrix[4] + "," + texMatrix[5] + "," + texMatrix[6] + "," + texMatrix[7]
+                            + " | " + texMatrix[8] + "," + texMatrix[9] + "," + texMatrix[10] + "," + texMatrix[11]
+                            + " | " + texMatrix[12] + "," + texMatrix[13] + "," + texMatrix[14] + "," + texMatrix[15] + "]");
+                }
                 texMatrixSerial++;
                 hasEverUpdatedTex = true;
                 didUpdateTex = true;
@@ -1511,6 +1518,15 @@ public final class GlUpscaleRenderer implements SurfaceTexture.OnFrameAvailableL
             // Path B: render to HardwareBuffer FBO, submit via SurfaceControl.
             // Keep window surface current (Mali needs it for EGLImage writes).
             if (usingSurfaceControlPath && scFBO != 0 && scLayer != null && scHardwareBuffer != null) {
+                // Bind rotated+letterboxed VBOs for FBO
+                // Rotates video 90° CW + letterboxes in portrait buffer + Y-flips for FBO
+                GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vboPosSC);
+                GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, 0);
+                GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vboUvSC);
+                GLES20.glVertexAttribPointer(1, 2, GLES20.GL_FLOAT, false, 0, 0);
+                GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0);
+                quadBound = false; // force rebind of normal quad after
+
                 bindFramebufferCached(scFBO);
                 GLES20.glViewport(0, 0, scBufW, scBufH);
                 drawOesToScreen();
@@ -2614,6 +2630,32 @@ public final class GlUpscaleRenderer implements SurfaceTexture.OnFrameAvailableL
             GLES20.glGenBuffers(1, tmpIntArray, 0); vboPos = tmpIntArray[0];
             GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vboPos);
             GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, quadPos.capacity()*4, quadPos, GLES20.GL_STATIC_DRAW);
+            // Pre-allocate flipped VBO for FBO rendering (Y flip for SurfaceControl path)
+            float[] FLIPPED = {-1,1, 1,1, -1,-1, 1,-1};
+            FloatBuffer flippedBuf = ByteBuffer.allocateDirect(FLIPPED.length*4)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer();
+            flippedBuf.put(FLIPPED).position(0);
+            GLES20.glGenBuffers(1, tmpIntArray, 0); vboPosFlipped = tmpIntArray[0];
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vboPosFlipped);
+            GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, flippedBuf.capacity()*4, flippedBuf, GLES20.GL_STATIC_DRAW);
+            // Rotated + letterboxed quad for SurfaceControl portrait buffer
+            // Video 1280x720 rotated 90° CW into 720x1600 buffer = 720x1280 with 160px bars
+            // NDC Y: -0.8 to 0.8. UVs rotated 90° CW for landscape viewing.
+            float[] SC_POS = {-1f, 0.8f,  1f, 0.8f,  -1f,-0.8f,  1f,-0.8f};
+            // 90° opposite rotation (camera bump on left when held landscape)
+            float[] SC_UV  = { 1f, 0f,    1f, 1f,     0f, 0f,    0f, 1f};
+            FloatBuffer scPosBuf = ByteBuffer.allocateDirect(SC_POS.length*4)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer();
+            scPosBuf.put(SC_POS).position(0);
+            FloatBuffer scUvBuf = ByteBuffer.allocateDirect(SC_UV.length*4)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer();
+            scUvBuf.put(SC_UV).position(0);
+            GLES20.glGenBuffers(1, tmpIntArray, 0); vboPosSC = tmpIntArray[0];
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vboPosSC);
+            GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, scPosBuf.capacity()*4, scPosBuf, GLES20.GL_STATIC_DRAW);
+            GLES20.glGenBuffers(1, tmpIntArray, 0); vboUvSC = tmpIntArray[0];
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vboUvSC);
+            GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, scUvBuf.capacity()*4, scUvBuf, GLES20.GL_STATIC_DRAW);
             GLES20.glGenBuffers(1, tmpIntArray, 0); vboUv = tmpIntArray[0];
             GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vboUv);
             GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, quadUv.capacity()*4, quadUv, GLES20.GL_STATIC_DRAW);
