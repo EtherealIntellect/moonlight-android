@@ -1,3 +1,58 @@
+# EtherealIntellect's Fork — DEVICE Composition & Front Buffer Rendering
+
+This fork adds experimental low-latency display paths that bypass Android's triple-buffered SurfaceFlinger pipeline. Based on [derflacco's Artemide fork](https://github.com/derflacco/moonlight-android/tree/Artemide_Experimental_Async).
+
+## What's New
+
+### Path B: HardwareBuffer FBO + SurfaceControl (Mali/MediaTek, API 33+)
+Renders decoded video into a `HardwareBuffer`-backed FBO via a JNI/EGLImage bridge, then submits directly via `SurfaceControl.Transaction.setBuffer()`. When the HWC assigns a hardware overlay plane (DEVICE composition), this **bypasses the triple-buffered framebuffer pipeline entirely**.
+
+- **50th percentile display latency: 10ms** (down from 32ms)
+- Tested on: Deutsche Telekom T Phone (MT6833 / Mali-G57 MC2 / Android 14)
+
+### Path A: EGL Single-Buffer Front Buffer (Adreno)
+Uses `EGL_KHR_mutable_render_buffer` to switch to `EGL_SINGLE_BUFFER` mode, bypassing the compositor entirely. Auto-detected on Adreno GPUs.
+
+- **198ms human benchmark** (down from 240ms)
+- Tested on: Xiaomi Mi 5s Plus (SD821 / Adreno 530 / Android 8)
+
+### Setup for Path B (Mali/MediaTek)
+1. Enable **Front Buffer Rendering** in settings
+2. Set app orientation to **Portrait**
+3. Set video scaling to **Fill** (not Fit)
+4. Hold the phone in landscape — video content is rotated in GL
+
+Portrait + Fill avoids ROT_90 and SCALE transforms that force CLIENT (GPU) composition on MediaTek's HWC.
+
+### Technical Details
+
+```
+Normal pipeline:
+  MediaCodec → Surface → BufferQueue (3 deep) → SF GPU composite → framebuffer (3 deep) → display
+  Latency: ~33ms
+
+Path B (this fork):
+  MediaCodec → SurfaceTexture → GL blit → HardwareBuffer FBO → SurfaceControl.Transaction → HWC overlay → display
+  Latency: ~10ms
+
+Path A (this fork, Adreno only):
+  MediaCodec → SurfaceTexture → GL blit → EGL single-buffer front buffer → display scans out directly
+  Latency: ~0ms compositor overhead
+```
+
+See [readme_addon.txt](readme_addon.txt) for the full implementation guide with all the gotchas.
+
+### Verify with ADB
+```bash
+# Check composition type (DEVICE = working, CLIENT = fallback)
+adb shell dumpsys SurfaceFlinger | grep "moonlight-frontbuf" -A 2
+
+# Measure latency
+adb shell dumpsys gfxinfo com.limelight.perf.custom | grep percentile
+```
+
+---
+
 # Artemis Android
 
 Previously named Moonlight Noir
